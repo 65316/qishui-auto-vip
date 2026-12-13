@@ -1,0 +1,674 @@
+# -*- coding: utf-8 -*-
+"""汽水音乐自动领VIP —— 图形界面
+
+双击「启动界面.bat」运行。点「开始」接管手机自动领奖，日志实时滚动，
+顶部显示设备状态、当前动作和已领次数。
+"""
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+from tkinter import messagebox, scrolledtext
+
+FROZEN = getattr(sys, "frozen", False)
+if FROZEN:
+    BASE = os.path.dirname(sys.executable)
+    SCRIPT = os.path.join(BASE, "qishui_worker.exe")
+else:
+    BASE = os.path.dirname(os.path.abspath(__file__))
+    SCRIPT = os.path.join(BASE, "qishui_adb.py")
+
+
+def _find_adb():
+    for c in (os.environ.get("ADB"),
+              os.path.join(BASE, "adb.exe"),
+              r"C:\Users\luo\Downloads\scrcpy-v5.0.1\scrcpy-win64-v5.0.1\adb.exe"):
+        if c and os.path.exists(c):
+            return c
+    return "adb"
+
+
+ADB = _find_adb()
+
+HELP_TEXT = """【日常使用】
+1. 手机打开汽水音乐 →「看广告领 VIP」页面
+2. 点「测试连接」确认设备在线（会显示 USB 还是无线）
+3. 点「开始」，窗口最小化就行，别关
+4. 刷到当天额度用完会自动停，日志显示「明日再来」
+
+【连接失败怎么重连】
+① 提示「没检测到手机」
+   - 手机开发者选项 → 无线调试：确认是打开的（手机重启后经常自己关）
+   - 手机和电脑必须连同一个 Wi-Fi：电脑 IP 192.168.10.x，手机也必须是 192.168.10.x
+   - 手机无线调试页面里能看到当前的 IP:端口
+
+② 提示「shell 没返回」或经常「界面读取失败」
+   - 手机省电把后台杀了：把汽水音乐加入「不受电池优化限制」，充电时不要锁屏
+
+③ 手动重连（电脑按 Win+R 输入 cmd 回车，逐条执行）：
+   adb kill-server
+   adb connect 手机IP:端口
+   （IP:端口 用手机无线调试页面显示的，常见是 192.168.10.66:5555）
+   然后界面点「测试连接」
+
+④ 以上都不行 → 插数据线：
+   开发者选项 → USB 调试 打开 → 插线 → 手机上点「允许」→ 界面点「测试连接」
+
+【换新手机：无线配对，只需一次】
+1. 手机开无线调试 → 点「使用配对码配对设备」
+   → 屏幕显示 IP:配对端口 和 6 位配对码
+2. 电脑开 cmd，执行：
+   adb pair 手机IP:配对端口
+   提示输入配对码时输入那 6 位，看到 Successfully paired 就成
+3. 再执行：
+   adb connect 手机IP:5555
+   （地址用无线调试页面显示的，不一定是 5555）
+4. 界面点「测试连接」→ 显示「（无线）」即成功
+
+【换新手机：要改坐标（重点）】
+坐标已按分辨率自动换算，多数手机不用改。如果日志一直「空闲中」、领不到，
+说明按钮位置对不上，用界面上的「📐 坐标校准」：
+1. 手机停在广告页（能看到右上角胶囊 / 直播间）
+2. 点「📐 坐标校准」，它会自动截当前手机屏幕
+3. 选「胶囊」或「直播间 ✕」，在图片上点按钮中心
+4. 点「🧪 测试点击」看手机上有没有点中（没中就在图上再点准一点）
+5. 点「💾 保存」，关掉后重新点「开始」生效
+
+也可以手动改 qishui_adb.py 顶部：
+   CAPSULE_PT = (x, y)
+   LIVE_CLOSE_PT = (x, y)
+（这两个是 1080×2400 基准坐标，程序按实际分辨率换算）
+
+【日志怎么看】
+- 「盲点领取胶囊」「识别到 领取奖励」 → 正常在刷
+- 「空闲中」连续一分钟以上不领 → 卡住了，按上面的重连步骤查
+- 「明日再来」「已达上限」 → 今天的刷完了
+- 「设备不在线」 → 连接掉了，按【连接失败怎么重连】处理
+"""
+
+ACTION_RE = re.compile(r"识别到 (.+?) ->")
+REWARD_RE = re.compile(r"已领 (\d+)/(\d+)")
+CLAIM_RE = re.compile(r"识别到 领取奖励")
+LIVE_RE = re.compile(r"在直播间")
+CAPSULE_RE = re.compile(r"盲点领取胶囊")
+FAIL_RE = re.compile(r"界面读取失败")
+DONE_RE = re.compile(r"结束|明日再来|达到上限|已领完")
+STAT_RE = re.compile(r"今日已领 (\d+) 次（累计 (\d+) 天）")
+LOCK_RE = re.compile(r"已经有一个实例")
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.proc = None
+        self.q = queue.Queue()
+        self.auto_restart = tk.BooleanVar(value=True)
+        self.user_stopped = False
+        self.reward_count = 0
+        self.claim_count = 0
+        self._sched_last = ""
+
+        root.title("汽水音乐 自动领VIP")
+        root.geometry("680x560")
+        root.minsize(520, 420)
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self._build()
+        self._poll()
+        self.root.after(5000, self._sched_tick)
+
+    # ---------- 界面 ----------
+    def _build(self):
+        top = tk.Frame(self.root, padx=10, pady=8)
+        top.pack(fill="x")
+
+        self.btn_start = tk.Button(top, text="▶ 开始", width=10, command=self.start)
+        self.btn_start.pack(side="left")
+        self.btn_stop = tk.Button(top, text="■ 停止", width=10, command=self.stop, state="disabled")
+        self.btn_stop.pack(side="left", padx=6)
+        self.btn_test = tk.Button(top, text="🔍 测试连接", width=10, command=self.test_connection)
+        self.btn_test.pack(side="left")
+        self.btn_help = tk.Button(top, text="❓ 使用说明", width=10, command=self.show_help)
+        self.btn_help.pack(side="left", padx=6)
+
+        tk.Label(top, text="次数上限").pack(side="left", padx=(14, 2))
+        self.var_max = tk.StringVar(value="999")
+        tk.Entry(top, textvariable=self.var_max, width=6).pack(side="left")
+        self.chk_auto = tk.Checkbutton(top, text="掉线自动重开", variable=self.auto_restart)
+        self.chk_auto.pack(side="left", padx=10)
+
+        self.lbl_state = tk.Label(top, text="就绪", fg="#555")
+        self.lbl_state.pack(side="right")
+
+        sched = tk.Frame(self.root, padx=10)
+        sched.pack(fill="x")
+        self.var_sched_on = tk.BooleanVar(value=False)
+        tk.Checkbutton(sched, text="定时开始", variable=self.var_sched_on,
+                       command=self._toggle_sched).pack(side="left")
+        self.var_sched_time = tk.StringVar(value="09:00")
+        tk.Entry(sched, textvariable=self.var_sched_time, width=8).pack(side="left", padx=4)
+        self.lbl_sched = tk.Label(sched, text="每天到点自动开始（界面要开着）", fg="#888")
+        self.lbl_sched.pack(side="left", padx=6)
+        tk.Button(sched, text="📐 坐标校准", command=self.show_calibrate).pack(side="right")
+
+        info = tk.Frame(self.root, padx=10)
+        info.pack(fill="x")
+        self.lbl_device = tk.Label(info, text="设备：检查中…", anchor="w")
+        self.lbl_device.pack(fill="x")
+        self.lbl_action = tk.Label(info, text="当前：—", anchor="w")
+        self.lbl_action.pack(fill="x")
+        self.lbl_reward = tk.Label(info, text="今日已领：0 次（累计 0 天）", anchor="w")
+        self.lbl_reward.pack(fill="x")
+
+        self.txt = scrolledtext.ScrolledText(self.root, height=18, state="disabled",
+                                             font=("Microsoft YaHei UI", 9), wrap="word")
+        self.txt.pack(fill="both", expand=True, padx=10, pady=6)
+        self.txt.tag_configure("ok", foreground="#0a7d0a")
+        self.txt.tag_configure("warn", foreground="#b06a00")
+        self.txt.tag_configure("muted", foreground="#888888")
+
+        self._log("点「开始」接管手机：请先在手机上打开汽水音乐「看广告领VIP」页面。", "muted")
+        self._check_device()
+
+    def _set_state(self, text, color="#555"):
+        self.lbl_state.config(text=text, fg=color)
+
+    # ---------- 日志 ----------
+    def _log(self, line, tag=None):
+        self.txt.config(state="normal")
+        self.txt.insert("end", line + "\n", tag or ())
+        # 只保留最近 2000 行，防止越跑越卡
+        try:
+            lines = int(self.txt.index("end-1c").split(".")[0])
+            if lines > 2000:
+                self.txt.delete("1.0", "200.0")
+        except ValueError:
+            pass
+        self.txt.config(state="disabled")
+        self.txt.see("end")
+
+    # ---------- 设备 ----------
+    def _adb_devices(self):
+        try:
+            out = subprocess.run(
+                [ADB, "devices"], capture_output=True, text=True, timeout=12,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).stdout
+        except Exception as e:
+            return [], f"adb 检查失败：{e}"
+        serials = []
+        for line in out.splitlines()[1:]:
+            parts = line.split()
+            if len(parts) >= 2 and parts[-1] == "device":
+                serials.append(parts[0])
+        if serials:
+            return serials, None
+        return [], "没检测到手机（插好数据线，或手机和电脑连同一 Wi-Fi 开无线调试）"
+
+    def _pick(self, serials):
+        """优先无线（带 : 的地址），这样拔掉数据线也能继续刷。"""
+        wireless = [s for s in serials if ":" in s]
+        return (wireless or serials)[0]
+
+    def _connect_wireless(self, timeout=12):
+        """mDNS 找手机当前广播的调试端口并 adb connect，返回地址或 None。
+
+        Android 11+ 配对后广播 _adb-tls-connect._tcp，部分机型（如 MIUI）
+        广播 _adb._tcp（固定 5555），两种都认，IP 变了也能找到。
+        """
+        try:
+            out = subprocess.run(
+                [ADB, "mdns", "services"], capture_output=True, text=True, timeout=timeout,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).stdout
+        except Exception:
+            return None
+        cands = []
+        for line in out.splitlines():
+            if ("_adb-tls-connect._tcp" in line or "_adb._tcp" in line) and ":" in line:
+                addr = line.split()[-1]
+                if re.match(r"^[\d.]+:\d+$", addr):
+                    cands.append(addr)
+        for addr in cands:
+            try:
+                r = subprocess.run(
+                    [ADB, "connect", addr], capture_output=True, text=True, timeout=timeout,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if "connected to" in (r.stdout + r.stderr):
+                    return addr
+            except Exception:
+                continue
+        return None
+
+    def _ensure_serial(self):
+        serials, err = self._adb_devices()
+        if serials:
+            return self._pick(serials), err
+        found = self._connect_wireless()
+        if found:
+            time.sleep(1)
+            serials, err = self._adb_devices()
+            if serials:
+                return self._pick(serials), None
+            return found, None
+        return None, err
+
+    def _check_device(self):
+        def work():
+            serial, err = self._ensure_serial()
+            if serial:
+                label = "设备：✅ " + serial + ("（无线）" if ":" in serial else "（USB）")
+            else:
+                label = "设备：❌ " + (err or "")
+            self.root.after(0, lambda: self.lbl_device.config(
+                text=label, fg=("#0a7d0a" if serial else "#a00000")))
+        threading.Thread(target=work, daemon=True).start()
+
+    # ---------- 坐标校准 ----------
+    def show_calibrate(self):
+        """截当前手机屏幕，在图上点位置，保存成 config.json 的基准坐标。"""
+        serial = getattr(self, "serial", None)
+        if not serial:
+            serial, _ = self._ensure_serial()
+        if not serial:
+            messagebox.showwarning("没设备", "先点「测试连接」确认手机连上了")
+            return
+        png = os.path.join(BASE, "_screen.png")
+        try:
+            with open(png, "wb") as f:
+                subprocess.run(
+                    [ADB, "-s", serial, "exec-out", "screencap", "-p"],
+                    stdout=f, timeout=20,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+        except Exception as e:
+            messagebox.showerror("截图失败", str(e))
+            return
+        try:
+            img = tk.PhotoImage(file=png)
+        except Exception as e:
+            messagebox.showerror("读取截图失败", str(e))
+            return
+
+        sw, sh = img.width(), img.height()
+        factor = max(1, -(-sw // 520), -(-sh // 760))  # 向上取整，缩到窗口内
+        disp = img.subsample(factor) if factor > 1 else img
+        cal = {}
+
+        win = tk.Toplevel(self.root)
+        win.title("坐标校准")
+        win.geometry(f"{sw // factor + 40}x{sh // factor + 170}")
+        win.img = img  # 防止被回收
+
+        tk.Label(win, text="先选要校准的按钮，再在下面图片上点它的中心位置：",
+                 font=("Microsoft YaHei UI", 9)).pack(pady=(8, 2))
+        var = tk.StringVar(value="capsule")
+        row = tk.Frame(win)
+        row.pack()
+        tk.Radiobutton(row, text="右上角「领取成功」胶囊", variable=var, value="capsule").pack(side="left")
+        tk.Radiobutton(row, text="直播间右上角 ✕", variable=var, value="live_close").pack(side="left", padx=10)
+
+        canvas = tk.Canvas(win, width=sw // factor, height=sh // factor,
+                           highlightthickness=1, highlightbackground="#aaa")
+        canvas.pack(pady=4)
+        canvas.create_image(0, 0, anchor="nw", image=disp)
+
+        lbl_pos = tk.Label(win, text="还没点位置", fg="#555")
+        lbl_pos.pack()
+
+        def on_click(ev):
+            ax, ay = ev.x * factor, ev.y * factor
+            cal[var.get()] = (ax, ay)
+            name = "胶囊" if var.get() == "capsule" else "直播间✕"
+            lbl_pos.config(text=f"{name}：实际坐标 ({ax}, {ay})", fg="#0a7d0a")
+            canvas.delete("mark")
+            canvas.create_oval(ev.x - 7, ev.y - 7, ev.x + 7, ev.y + 7,
+                               outline="red", width=2, tags="mark")
+
+        canvas.bind("<Button-1>", on_click)
+
+        def test_tap():
+            t = var.get()
+            if t not in cal:
+                messagebox.showinfo("提示", "先在图片上点一下位置")
+                return
+            x, y = cal[t]
+            subprocess.run(
+                [ADB, "-s", serial, "shell", "input", "tap", str(x), str(y)], timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            lbl_pos.config(text=f"已测试点击 ({x}, {y})，看手机上有没有点中", fg="#b06a00")
+
+        def save():
+            if not cal:
+                messagebox.showinfo("提示", "先在图片上点一下位置")
+                return
+            try:
+                with open(os.path.join(BASE, "config.json"), encoding="utf-8") as f:
+                    cfg = json.load(f)
+            except Exception:
+                cfg = {}
+            for k, (x, y) in cal.items():
+                cfg[k] = [round(x * 1080 / sw), round(y * 2400 / sh)]
+            with open(os.path.join(BASE, "config.json"), "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=1)
+            lbl_pos.config(text="已保存，重新点「开始」生效", fg="#0a7d0a")
+            self._log("坐标校准已保存到 config.json，重新点开始生效", "ok")
+
+        btns = tk.Frame(win)
+        btns.pack(pady=6)
+        tk.Button(btns, text="🧪 测试点击", command=test_tap).pack(side="left", padx=4)
+        tk.Button(btns, text="💾 保存", command=save).pack(side="left", padx=4)
+        tk.Button(btns, text="关闭", command=win.destroy).pack(side="left", padx=4)
+
+        def on_close():
+            try:
+                os.remove(png)
+            except OSError:
+                pass
+            win.destroy()
+        win.protocol("WM_DELETE_WINDOW", on_close)
+
+    # ---------- 使用说明 ----------
+    def show_help(self):
+        win = tk.Toplevel(self.root)
+        win.title("使用说明 / 重连步骤")
+        win.geometry("640x640")
+        txt = scrolledtext.ScrolledText(win, wrap="word",
+                                        font=("Microsoft YaHei UI", 10))
+        txt.pack(fill="both", expand=True, padx=10, pady=(10, 4))
+        txt.insert("end", HELP_TEXT)
+        txt.config(state="disabled")
+        tk.Button(win, text="关闭", width=10, command=win.destroy).pack(pady=8)
+
+    # ---------- 定时 ----------
+    def _toggle_sched(self):
+        if self.var_sched_on.get():
+            try:
+                hh, mm = self.var_sched_time.get().strip().split(":")
+                if not (0 <= int(hh) <= 23 and 0 <= int(mm) <= 59):
+                    raise ValueError
+            except Exception:
+                messagebox.showwarning("时间不对", "格式 HH:MM，比如 09:00")
+                self.var_sched_on.set(False)
+                return
+            self.lbl_sched.config(
+                text=f"已开启：每天 {int(hh):02d}:{int(mm):02d} 自动开始（界面要开着）", fg="#0a7d0a")
+        else:
+            self.lbl_sched.config(text="每天到点自动开始（界面要开着）", fg="#888")
+
+    def _sched_tick(self):
+        if self.var_sched_on.get():
+            now = time.strftime("%H:%M")
+            today = time.strftime("%Y-%m-%d")
+            target = self.var_sched_time.get().strip()
+            try:
+                hh, mm = target.split(":")
+                target = f"{int(hh):02d}:{int(mm):02d}"
+            except Exception:
+                target = ""
+            if target and now == target and self._sched_last != today:
+                self._sched_last = today
+                if not (self.proc and self.proc.poll() is None):
+                    self._log(f"定时到点（{target}），自动开始", "ok")
+                    self.start()
+        self.root.after(20000, self._sched_tick)
+
+    # ---------- 统计 ----------
+    def _load_today_stat(self):
+        try:
+            with open(os.path.join(BASE, "stats.json"), encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            return 0, 0
+        today = time.strftime("%Y-%m-%d")
+        return data.get(today, {}).get("count", 0), len(data)
+
+    # ---------- 连接测试 ----------
+    def test_connection(self):
+        self.btn_test.config(state="disabled")
+        self._set_state("测试连接…", "#b06a00")
+
+        def work():
+            serial, err = self._ensure_serial()
+            if not serial:
+                self.q.put(("__TEST__", False, err or "没找到设备"))
+                return
+            shell_ok = False
+            try:
+                r = subprocess.run(
+                    [ADB, "-s", serial, "shell", "echo", "ok"],
+                    capture_output=True, text=True, timeout=10,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                shell_ok = "ok" in r.stdout
+            except Exception:
+                pass
+            fg = ""
+            try:
+                # 在手机端 grep，只传回一行，比拉整份 dumpsys 快得多
+                w = subprocess.run(
+                    [ADB, "-s", serial, "shell", "dumpsys window | grep mCurrentFocus"],
+                    capture_output=True, text=True, timeout=8,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                ).stdout
+                for line in w.splitlines():
+                    if "mCurrentFocus" in line:
+                        fg = line.strip()
+                        break
+            except Exception:
+                pass
+            self.q.put(("__TEST__", True, serial, shell_ok, fg))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_test(self, item):
+        self.btn_test.config(state="normal")
+        if not item[1]:
+            self._log("—— 连接测试 ——", "warn")
+            self._log("❌ " + str(item[2]), "warn")
+            self._set_state("连接失败", "#a00000")
+            self.lbl_device.config(text="设备：❌ " + str(item[2]), fg="#a00000")
+            return
+        serial, shell_ok, fg = item[2], item[3], item[4]
+        kind = "无线" if ":" in serial else "USB"
+        self._log("—— 连接测试 ——", "ok")
+        self._log(f"✅ 设备在线：{serial}（{kind}）", "ok")
+        self._log("✅ shell 通信正常" if shell_ok else "⚠️ shell 没返回，adb 可能不稳",
+                  "ok" if shell_ok else "warn")
+        if "com.luna.music" in fg:
+            self._log("✅ 手机前台是汽水音乐", "ok")
+        elif fg:
+            self._log(f"ℹ️ 手机前台不是汽水音乐：{fg}", "muted")
+        else:
+            self._log("ℹ️ 读不到前台应用", "muted")
+        self.lbl_device.config(text=f"设备：✅ {serial}（{kind}）", fg="#0a7d0a")
+        self._set_state("连接正常", "#0a7d0a")
+
+    # ---------- 启停 ----------
+    def start(self):
+        if self.proc and self.proc.poll() is None:
+            return
+        try:
+            max_ads = int(self.var_max.get().strip() or "999")
+        except ValueError:
+            messagebox.showwarning("次数不对", "次数上限要填数字，比如 999")
+            return
+        self.max_ads = max(1, max_ads)
+        self.user_stopped = False
+        self.reward_count = 0
+        self.claim_count = 0
+        n, days = self._load_today_stat()
+        self.lbl_reward.config(text=f"今日已领：{n} 次（累计 {days} 天）")
+        self.btn_start.config(state="disabled")
+        self.btn_stop.config(state="normal")
+        self._set_state("检查设备…", "#b06a00")
+        self._check_device()
+
+        def precheck():
+            serial, err = self._ensure_serial()
+            if not serial:
+                self.q.put("__NODEV__:" + (err or ""))
+                return
+            self.q.put("__GO__:" + serial)
+        threading.Thread(target=precheck, daemon=True).start()
+
+    def _start_child(self, serial):
+        self.serial = serial
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+        if FROZEN:
+            cmd = [SCRIPT, "--serial", serial, "--max-ads", str(self.max_ads)]
+        else:
+            cmd = [sys.executable, SCRIPT, "--serial", serial, "--max-ads", str(self.max_ads)]
+        try:
+            self.proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
+                cwd=BASE, env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception as e:
+            self._set_state("启动失败", "#a00000")
+            self._log(f"启动子进程失败：{e}", "warn")
+            self._reset_buttons()
+            return
+        self._set_state("运行中", "#0a7d0a")
+        self._log("—— 已启动 ——", "ok")
+        threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
+
+    def _reader(self, proc):
+        try:
+            for line in proc.stdout:
+                self.q.put(line.rstrip("\r\n"))
+        except Exception as e:
+            self.q.put(f"[读取输出出错] {e}")
+        proc.wait()
+        self.q.put(("__EXIT__", proc.returncode))
+
+    def stop(self):
+        self.user_stopped = True
+        p = self.proc
+        self.proc = None
+        if p and p.poll() is None:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+        self._reset_buttons()
+        self._set_state("已停止", "#a00000")
+        self._log("—— 已停止 ——", "warn")
+
+    def _reset_buttons(self):
+        self.btn_start.config(state="normal")
+        self.btn_stop.config(state="disabled")
+
+    # ---------- 事件循环 ----------
+    def _poll(self):
+        try:
+            while True:
+                item = self.q.get_nowait()
+                if isinstance(item, tuple):
+                    if item[0] == "__EXIT__":
+                        self._on_exit(item[1])
+                    elif item[0] == "__TEST__":
+                        self._on_test(item)
+                    continue
+                if item.startswith("__GO__:"):
+                    self._start_child(item.split(":", 1)[1])
+                elif item.startswith("__NODEV__:"):
+                    self._log("设备：" + item.split(":", 1)[1], "warn")
+                    self._set_state("没有设备", "#a00000")
+                    self._reset_buttons()
+                else:
+                    self._handle_line(item)
+        except queue.Empty:
+            pass
+        self.root.after(120, self._poll)
+
+    def _on_exit(self, code=None):
+        if self.user_stopped:
+            return  # 用户手动停的，状态已在 stop() 里设好
+        self.proc = None
+        if code == 0:
+            # 正常结束：今日刷完/达到次数上限，不自动重开
+            self._set_state("已刷完（正常结束）", "#0a7d0a")
+            self._log("—— 今日刷完，已停止 ——", "ok")
+            self._reset_buttons()
+            return
+        if code == 5:
+            self._set_state("有另一个实例在跑", "#a00000")
+            self._reset_buttons()
+            return
+        if self.auto_restart.get():
+            self._set_state("子进程退出，5 秒后重开", "#b06a00")
+            self._log(f"—— 子进程退出（code={code}），5 秒后自动重开 ——", "warn")
+            self.root.after(5000, self._restart_if_needed)
+        else:
+            self._set_state(f"已退出（code={code}）", "#a00000")
+            self._reset_buttons()
+
+    def _restart_if_needed(self):
+        if self.user_stopped or (self.proc and self.proc.poll() is None):
+            return
+        serial, _ = self._ensure_serial()
+        if not serial:
+            self._set_state("没有设备", "#a00000")
+            self._reset_buttons()
+            return
+        self._start_child(serial)
+
+    def _handle_line(self, line):
+        tag = None
+        if FAIL_RE.search(line):
+            tag = "muted"
+        if CLAIM_RE.search(line):
+            tag = "ok"
+            self.lbl_action.config(text="当前：领取奖励中")
+        m = STAT_RE.search(line)
+        if m:
+            self.lbl_reward.config(text=f"今日已领：{m.group(1)} 次（累计 {m.group(2)} 天）")
+            tag = "ok"
+        m = ACTION_RE.search(line)
+        if m:
+            self.lbl_action.config(text="当前：" + m.group(1))
+        elif LIVE_RE.search(line):
+            self.lbl_action.config(text="当前：退出直播间")
+            tag = "warn"
+        elif CAPSULE_RE.search(line):
+            self.lbl_action.config(text="当前：点击领取胶囊")
+        elif "空闲中" in line:
+            self.lbl_action.config(text="当前：等待广告/空闲")
+        elif DONE_RE.search(line):
+            tag = "ok"
+            self.lbl_action.config(text="当前：今日已刷完")
+        if LOCK_RE.search(line):
+            tag = "warn"
+            self._log(line, tag)
+            self._log("有另一个实例在跑：先双击 stop_ads.bat 或关掉旧窗口再点开始。", "warn")
+            self._set_state("已被其他实例占用", "#a00000")
+            self._reset_buttons()
+            return
+        self._log(line, tag)
+
+    # ---------- 关闭 ----------
+    def on_close(self):
+        if self.proc and self.proc.poll() is None:
+            if not messagebox.askyesno("退出", "脚本还在运行，停止并退出？"):
+                return
+        self.stop()
+        self.root.destroy()
+
+
+def main():
+    root = tk.Tk()
+    app = App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

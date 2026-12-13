@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.spec
+build/
+dist/
+stats.json
+config.json
+_screen.png
+run.lock
+run_live.txt
+worker.log
+supervisor.log
