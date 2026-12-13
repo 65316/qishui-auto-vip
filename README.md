@@ -1,5 +1,7 @@
 # 汽水音乐 自动领 VIP
 
+**[⬇️ 下载免安装版（Windows，无需 Python）](https://github.com/65316/qishui-auto-vip/releases/latest)** ｜ 下载后见下方「快速开始」
+
 Windows 端的汽水音乐「看广告领 VIP」自动点击工具。通过 adb 连接手机，读取界面
 无障碍节点文字来识别按钮（认字为主、坐标兜底），自动完成
 「看广告 → 领取成功 → 领取奖励 → 下一支」的循环。无 OCR 依赖，电脑可正常使用。
@@ -20,11 +22,12 @@ Windows 端的汽水音乐「看广告领 VIP」自动点击工具。通过 adb 
 
 ### 方式一：打包版（推荐，不需要 Python）
 
-1. 拷贝 `dist` 文件夹到任意位置（含 `汽水音乐自动领VIP.exe`、`qishui_worker.exe`、`adb.exe`）
-2. 手机打开「开发者选项 → USB 调试」，插上数据线，手机上点「允许」
-3. 双击 `汽水音乐自动领VIP.exe`
-4. 手机打开汽水音乐「看广告领 VIP」页面
-5. 界面上点「🔍 测试连接」确认设备在线，再点「▶ 开始」
+1. 打开 [Releases](https://github.com/65316/qishui-auto-vip/releases/latest)，下载 `qishui-auto-vip-windows.zip`
+2. 解压到任意文件夹（里面有 `汽水音乐自动领VIP.exe`、`qishui_worker.exe`、`adb.exe`，三个文件必须放在一起）
+3. 手机打开「开发者选项 → USB 调试」，插上数据线，手机上点「允许」
+4. 双击 `汽水音乐自动领VIP.exe`
+5. 手机打开汽水音乐「看广告领 VIP」页面
+6. 界面上点「🔍 测试连接」确认设备在线，再点「▶ 开始」
 
 ### 方式二：源码运行
 
