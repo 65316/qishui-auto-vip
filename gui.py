@@ -13,7 +13,8 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import messagebox, scrolledtext
+import urllib.request
+from tkinter import messagebox, scrolledtext, simpledialog, ttk
 
 try:
     from qishui_adb import png_rgb
@@ -39,6 +40,9 @@ def _find_adb():
 
 
 ADB = _find_adb()
+
+VERSION = "1.3.0"
+GITHUB_REPO = "65316/qishui-auto-vip"
 
 
 def auto_detect_capsule(png_path):
@@ -182,7 +186,7 @@ class App:
         self.claim_count = 0
         self._sched_last = ""
 
-        root.title("汽水音乐 自动领VIP")
+        root.title(f"汽水音乐 自动领VIP  v{VERSION}")
         root.geometry("680x560")
         root.minsize(520, 420)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -203,6 +207,8 @@ class App:
         self.btn_test.pack(side="left")
         self.btn_help = tk.Button(top, text="❓ 使用说明", width=10, command=self.show_help)
         self.btn_help.pack(side="left", padx=6)
+        self.btn_update = tk.Button(top, text="🔄 检查更新", width=10, command=self.check_update)
+        self.btn_update.pack(side="left")
 
         tk.Label(top, text="次数上限").pack(side="left", padx=(14, 2))
         self.var_max = tk.StringVar(value="999")
@@ -224,6 +230,7 @@ class App:
         self.lbl_sched.pack(side="left", padx=6)
         tk.Button(sched, text="📐 坐标校准", command=self.show_calibrate).pack(side="right")
         tk.Button(sched, text="🧹 清理后台", command=self.cleanup_background).pack(side="right", padx=6)
+        tk.Button(sched, text="📱 设备档案", command=self.show_devices).pack(side="right")
 
         info = tk.Frame(self.root, padx=10)
         info.pack(fill="x")
@@ -341,9 +348,13 @@ class App:
                         capture_output=True, text=True, timeout=8,
                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     ).stdout.strip()
+                    if any(x in model.lower() for x in ("error", "not found", "adb")):
+                        model = ""
                 except Exception:
                     pass
-                label = ("设备：✅ " + (model + " · " if model else "") + serial +
+                name = self._device_name(serial, model)
+                head = f"{name}（{model}）" if (name and model) else (name or model or serial)
+                label = ("设备：✅ " + head + " · " + serial +
                          ("（无线）" if ":" in serial else "（USB）"))
             else:
                 label = "设备：❌ " + (err or "")
@@ -372,6 +383,164 @@ class App:
             self.lbl_coord.config(text="坐标：本机校准 " + "，".join(parts), fg="#0a7d0a")
         else:
             self.lbl_coord.config(text="坐标：默认（按分辨率换算）", fg="#555")
+
+    def _device_name(self, serial, model=""):
+        """查这台手机在档案里的名字：先按序列号，再按同型号兜底。"""
+        try:
+            with open(os.path.join(BASE, "config.json"), encoding="utf-8") as f:
+                devices = (json.load(f).get("devices") or {})
+        except Exception:
+            return ""
+        e = devices.get(serial) or {}
+        if e.get("name"):
+            return e["name"]
+        if model:
+            for v in devices.values():
+                if v.get("model") == model and v.get("name"):
+                    return v["name"]
+        return ""
+
+    # ---------- 设备档案 ----------
+    def show_devices(self):
+        cfg_path = os.path.join(BASE, "config.json")
+        win = tk.Toplevel(self.root)
+        win.title("设备档案")
+        win.geometry("800x430")
+        cols = ("name", "brand", "model", "size", "serial", "capsule", "live")
+        heads = {"name": "名称", "brand": "品牌", "model": "型号", "size": "分辨率",
+                 "serial": "序列号", "capsule": "胶囊", "live": "直播间✕"}
+        widths = {"name": 120, "brand": 80, "model": 100, "size": 90,
+                  "serial": 150, "capsule": 90, "live": 90}
+        tv = ttk.Treeview(win, columns=cols, show="headings", height=14)
+        for c in cols:
+            tv.heading(c, text=heads[c])
+            tv.column(c, width=widths[c], anchor="w")
+        tv.pack(fill="both", expand=True, padx=10, pady=8)
+
+        def load_cfg():
+            try:
+                with open(cfg_path, encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                return {}
+
+        def save_cfg(cfg):
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=1)
+
+        def refresh():
+            tv.delete(*tv.get_children())
+            for k, v in (load_cfg().get("devices") or {}).items():
+                tv.insert("", "end", iid=k, values=(
+                    v.get("name", ""), v.get("brand", ""), v.get("model", ""),
+                    v.get("size", ""), k,
+                    str(tuple(v.get("capsule") or ())),
+                    str(tuple(v.get("live_close") or ())),
+                ))
+        refresh()
+
+        def selected():
+            sel = tv.selection()
+            return sel[0] if sel else None
+
+        def rename():
+            k = selected()
+            if not k:
+                messagebox.showinfo("提示", "先选一条档案")
+                return
+            cfg = load_cfg()
+            cur = (cfg.get("devices", {}).get(k) or {}).get("name", "")
+            new = simpledialog.askstring("重命名", "给这台手机起个名字：",
+                                         initialvalue=cur, parent=win)
+            if not new:
+                return
+            cfg.setdefault("devices", {}).setdefault(k, {})["name"] = new.strip()
+            save_cfg(cfg)
+            refresh()
+            self._check_device()
+
+        def delete():
+            k = selected()
+            if not k:
+                messagebox.showinfo("提示", "先选一条档案")
+                return
+            if not messagebox.askyesno("删除", f"删除「{k}」的坐标档案？"):
+                return
+            cfg = load_cfg()
+            (cfg.get("devices") or {}).pop(k, None)
+            save_cfg(cfg)
+            refresh()
+
+        def apply_current():
+            k = selected()
+            if not k:
+                messagebox.showinfo("提示", "先选一条档案")
+                return
+            serial, _ = self._ensure_serial()
+            if not serial:
+                messagebox.showwarning("没设备", "先连上手机")
+                return
+            cfg = load_cfg()
+            src = (cfg.get("devices") or {}).get(k) or {}
+            dst = cfg.setdefault("devices", {}).setdefault(serial, {})
+            for key in ("capsule", "live_close"):
+                if src.get(key):
+                    dst[key] = src[key]
+            dst.setdefault("name", src.get("name") or serial)
+            for key in ("model", "brand", "size"):
+                if src.get(key):
+                    dst[key] = src[key]
+            save_cfg(cfg)
+            refresh()
+            self._update_coord_label(serial)
+            messagebox.showinfo("已应用", "坐标已复制到当前手机，重新点「开始」生效")
+
+        btns = tk.Frame(win)
+        btns.pack(pady=6)
+        tk.Button(btns, text="✏️ 重命名", command=rename).pack(side="left", padx=4)
+        tk.Button(btns, text="🗑 删除", command=delete).pack(side="left", padx=4)
+        tk.Button(btns, text="📌 应用到当前手机", command=apply_current).pack(side="left", padx=4)
+        tk.Button(btns, text="关闭", command=win.destroy).pack(side="left", padx=4)
+
+    # ---------- 检查更新 ----------
+    def check_update(self):
+        self.btn_update.config(state="disabled")
+
+        def work():
+            latest = None
+            info = ""
+            try:
+                req = urllib.request.Request(
+                    f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
+                    headers={"User-Agent": "qishui-auto-vip"})
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    data = json.load(r)
+                latest = (data.get("tag_name") or "").lstrip("v") or None
+                info = data.get("html_url") or ""
+            except Exception as e:
+                info = str(e)
+            self.q.put(("__UPDATE__", latest, info))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_update(self, latest, info):
+        self.btn_update.config(state="normal")
+        if latest is None:
+            messagebox.showwarning(
+                "检查更新失败",
+                "网络连不上 GitHub：\n" + str(info) +
+                f"\n\n可以手动打开 https://github.com/{GITHUB_REPO}/releases")
+            return
+
+        def key(v):
+            return tuple(int(x) for x in (re.findall(r"\d+", v) or ["0"])[:3])
+
+        if key(latest) > key(VERSION):
+            if messagebox.askyesno("发现新版本",
+                                   f"当前 v{VERSION}，最新 v{latest}。\n\n打开下载页？"):
+                import webbrowser
+                webbrowser.open(info or f"https://github.com/{GITHUB_REPO}/releases")
+        else:
+            messagebox.showinfo("检查更新", f"已是最新版本（v{VERSION}）")
 
     # ---------- 清理后台 ----------
     def cleanup_background(self):
@@ -433,6 +602,19 @@ class App:
             messagebox.showwarning("没设备", "先点「测试连接」确认手机连上了")
             return
         png = os.path.join(BASE, "_screen.png")
+        brand = model = ""
+        try:
+            out = subprocess.run(
+                [ADB, "-s", serial, "shell",
+                 "getprop ro.product.brand; getprop ro.product.model"],
+                capture_output=True, text=True, timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).stdout
+            lines = [l.strip() for l in out.splitlines() if l.strip()]
+            brand = lines[0] if len(lines) > 0 else ""
+            model = lines[1] if len(lines) > 1 else ""
+        except Exception:
+            pass
 
         def take_shot():
             try:
@@ -591,6 +773,11 @@ class App:
                 cfg = {}
             devices = cfg.setdefault("devices", {})
             entry = devices.setdefault(serial, {})
+            entry.setdefault("name", model or serial)
+            entry["brand"] = brand
+            entry["model"] = model
+            entry["size"] = f"{sw2}x{sh2}"
+            entry["last_seen"] = time.strftime("%Y-%m-%d %H:%M")
             for k, (x, y) in cal.items():
                 entry[k] = [round(x * 1080 / sw2), round(y * 2400 / sh2)]
             # 同分辨率的机型也能复用
@@ -821,6 +1008,8 @@ class App:
                         self._on_exit(item[1])
                     elif item[0] == "__TEST__":
                         self._on_test(item)
+                    elif item[0] == "__UPDATE__":
+                        self._on_update(item[1], item[2])
                     continue
                 if item.startswith("__GO__:"):
                     self._start_child(item.split(":", 1)[1])

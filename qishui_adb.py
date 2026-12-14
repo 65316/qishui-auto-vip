@@ -170,18 +170,23 @@ def load_config():
         return {}
 
 
-def resolve_coords(cfg, serial, size):
+def resolve_coords(cfg, serial, size, model=""):
     """取当前设备的校准坐标（1080×2400 基准）。
 
-    查找顺序：devices[serial] → devices["宽x高"] → 顶层旧格式 → 默认常量。
-    这样每台手机第一次校准后，下次插上自动用它的记录；同分辨率的机型也能复用。
+    查找顺序：devices[serial] → 同型号+同分辨率 → devices["宽x高"] → 旧顶层格式 → 默认。
+    按型号匹配能兼容「同一台手机换 USB/无线地址」和同型号换机。
     """
     devices = cfg.get("devices") or {}
-    entry = {}
-    if serial in devices:
-        entry = devices[serial]
-    else:
+    entry = devices.get(serial)
+    if not entry and model:
+        size_key = f"{size[0]}x{size[1]}"
+        for v in devices.values():
+            if v.get("model") == model and v.get("size") == size_key:
+                entry = v
+                break
+    if not entry:
         entry = devices.get(f"{size[0]}x{size[1]}", {})
+    entry = entry or {}
     cap = tuple(entry.get("capsule") or cfg.get("capsule") or CAPSULE_PT)
     live = tuple(entry.get("live_close") or cfg.get("live_close") or LIVE_CLOSE_PT)
     return cap, live
@@ -481,12 +486,15 @@ def main():
 
     log(f"启动 serial={args.serial} max_ads={args.max_ads} dry_run={args.dry_run}")
     size = screen_size(args.serial)
+    model = adb(args.serial, "shell", "getprop", "ro.product.model", timeout=8).strip()
+    if any(x in model.lower() for x in ("error", "not found", "adb")):
+        model = ""
     cfg = load_config()
-    cap_base, live_base = resolve_coords(cfg, args.serial, size)
+    cap_base, live_base = resolve_coords(cfg, args.serial, size, model)
     capsule = scaled_pt(cap_base, size)
     live_close = scaled_pt(live_base, size)
     src = "校准记录" if cfg.get("devices") else "默认坐标"
-    log(f"分辨率 {size[0]}x{size[1]}，胶囊 {capsule}，直播间关闭 {live_close}（{src}）")
+    log(f"{model or '未知机型'} {size[0]}x{size[1]}，胶囊 {capsule}，直播间关闭 {live_close}（{src}）")
 
     today_n, total_days = _today_stat()
     log(f"今日已领 {today_n} 次（累计 {total_days} 天）")
