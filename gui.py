@@ -507,13 +507,16 @@ class App:
             lbl_pos.config(text="本机已有校准记录（重新检测/点击会覆盖）", fg="#555")
 
         def on_click(ev):
+            # 画布可滚动：必须用 canvasx/canvasy 把窗口坐标换算成画布坐标，
+            # 否则滚动后点到的位置和红圈会错开
+            cx, cy = canvas.canvasx(ev.x), canvas.canvasy(ev.y)
             f = state["factor"]
-            ax, ay = ev.x * f, ev.y * f
+            ax, ay = cx * f, cy * f
             cal[var.get()] = (ax, ay)
             name = "胶囊" if var.get() == "capsule" else "直播间✕"
             lbl_pos.config(text=f"{name}：实际坐标 ({ax}, {ay})", fg="#0a7d0a")
             canvas.delete("mark")
-            canvas.create_oval(ev.x - 7, ev.y - 7, ev.x + 7, ev.y + 7,
+            canvas.create_oval(cx - 7, cy - 7, cx + 7, cy + 7,
                                outline="red", width=2, tags="mark")
 
         canvas.bind("<Button-1>", on_click)
