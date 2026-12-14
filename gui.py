@@ -229,6 +229,8 @@ class App:
         info.pack(fill="x")
         self.lbl_device = tk.Label(info, text="设备：检查中…", anchor="w")
         self.lbl_device.pack(fill="x")
+        self.lbl_coord = tk.Label(info, text="坐标：默认（按分辨率换算）", anchor="w", fg="#555")
+        self.lbl_coord.pack(fill="x")
         self.lbl_action = tk.Label(info, text="当前：—", anchor="w")
         self.lbl_action.pack(fill="x")
         self.lbl_reward = tk.Label(info, text="今日已领：0 次（累计 0 天）", anchor="w")
@@ -335,9 +337,31 @@ class App:
                 label = "设备：✅ " + serial + ("（无线）" if ":" in serial else "（USB）")
             else:
                 label = "设备：❌ " + (err or "")
-            self.root.after(0, lambda: self.lbl_device.config(
-                text=label, fg=("#0a7d0a" if serial else "#a00000")))
+
+            def done():
+                self.lbl_device.config(
+                    text=label, fg=("#0a7d0a" if serial else "#a00000"))
+                self._update_coord_label(serial)
+            self.root.after(0, done)
         threading.Thread(target=work, daemon=True).start()
+
+    def _update_coord_label(self, serial=None):
+        serial = serial or getattr(self, "serial", None)
+        try:
+            with open(os.path.join(BASE, "config.json"), encoding="utf-8") as f:
+                devices = (json.load(f).get("devices") or {})
+        except Exception:
+            devices = {}
+        rec = devices.get(serial) or {}
+        if rec:
+            parts = []
+            if rec.get("capsule"):
+                parts.append("胶囊 " + str(tuple(rec["capsule"])))
+            if rec.get("live_close"):
+                parts.append("直播间✕ " + str(tuple(rec["live_close"])))
+            self.lbl_coord.config(text="坐标：本机校准 " + "，".join(parts), fg="#0a7d0a")
+        else:
+            self.lbl_coord.config(text="坐标：默认（按分辨率换算）", fg="#555")
 
     # ---------- 清理后台 ----------
     def cleanup_background(self):
@@ -506,6 +530,20 @@ class App:
                 messagebox.showinfo("提示", "先在图上点位置，或点「🤖 自动检测胶囊」")
                 return
             sw2, sh2 = state["sw"], state["sh"]
+            # 合理性校验：胶囊和直播间✕都在屏幕顶部，点在中下部多半是点错了
+            problems = []
+            for k, (x, y) in cal.items():
+                name = "胶囊" if k == "capsule" else "直播间✕"
+                if y > sh2 * 0.20:
+                    problems.append(f"{name} 位置在屏幕中部/下部")
+                if k == "capsule" and x < sw2 * 0.45:
+                    problems.append("胶囊应该靠屏幕右侧")
+            if problems:
+                if not messagebox.askyesno(
+                        "坐标可能不对",
+                        "\n".join(dict.fromkeys(problems)) +
+                        "\n\n胶囊和直播间 ✕ 都在屏幕右上角，确认要保存吗？"):
+                    return
             try:
                 with open(os.path.join(BASE, "config.json"), encoding="utf-8") as f:
                     cfg = json.load(f)
@@ -521,6 +559,7 @@ class App:
                 json.dump(cfg, f, ensure_ascii=False, indent=1)
             lbl_pos.config(text="已保存到本机记录，重新点「开始」生效", fg="#0a7d0a")
             self._log(f"坐标校准已保存（设备 {serial}，{sw2}x{sh2}），重新点开始生效", "ok")
+            self._update_coord_label(serial)
 
         btns = tk.Frame(win)
         btns.pack(pady=6)
@@ -683,6 +722,7 @@ class App:
 
     def _start_child(self, serial):
         self.serial = serial
+        self._update_coord_label(serial)
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"
         if FROZEN:
