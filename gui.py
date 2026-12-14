@@ -41,7 +41,7 @@ def _find_adb():
 
 ADB = _find_adb()
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 GITHUB_REPO = "65316/qishui-auto-vip"
 
 
@@ -508,8 +508,18 @@ class App:
             lx, ly = num("livex"), num("livey")
             if cx is not None and cy is not None:
                 entry["capsule"] = [round(cx * 1080 / sw), round(cy * 2400 / sh)]
+                if entry["capsule"][1] > 480 or entry["capsule"][0] < 486:
+                    if not messagebox.askyesno(
+                            "坐标可能不对",
+                            "胶囊坐标看起来在屏幕中部/左侧。\n胶囊应在右上角，确定保存吗？"):
+                        return
             if lx is not None and ly is not None:
                 entry["live_close"] = [round(lx * 1080 / sw), round(ly * 2400 / sh)]
+                if entry["live_close"][1] > 480 or entry["live_close"][0] < 648:
+                    if not messagebox.askyesno(
+                            "坐标可能不对",
+                            "直播间✕坐标看起来在屏幕中部/左侧。\n✕应在右上角，确定保存吗？"):
+                        return
             s = getattr(self, "serial", None)
             key = s or ("manual-" + time.strftime("%Y%m%d%H%M%S"))
             try:

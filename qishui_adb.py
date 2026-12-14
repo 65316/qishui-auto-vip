@@ -170,6 +170,23 @@ def load_config():
         return {}
 
 
+def _valid_capsule(pt):
+    """胶囊必须在屏幕顶部右侧，否则视为错误记录（例如误点了屏幕中间）。"""
+    try:
+        x, y = pt
+        return 0 <= x <= BASE_W and 0 <= y <= BASE_H * 0.20 and x >= BASE_W * 0.45
+    except Exception:
+        return False
+
+
+def _valid_live(pt):
+    try:
+        x, y = pt
+        return 0 <= x <= BASE_W and 0 <= y <= BASE_H * 0.20 and x >= BASE_W * 0.60
+    except Exception:
+        return False
+
+
 def resolve_coords(cfg, serial, size, model=""):
     """取当前设备的校准坐标（1080×2400 基准）。
 
@@ -189,6 +206,10 @@ def resolve_coords(cfg, serial, size, model=""):
     entry = entry or {}
     cap = tuple(entry.get("capsule") or cfg.get("capsule") or CAPSULE_PT)
     live = tuple(entry.get("live_close") or cfg.get("live_close") or LIVE_CLOSE_PT)
+    if not _valid_capsule(cap):
+        cap = CAPSULE_PT
+    if not _valid_live(live):
+        live = LIVE_CLOSE_PT
     return cap, live
 
 
