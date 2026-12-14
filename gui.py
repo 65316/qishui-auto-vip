@@ -387,33 +387,41 @@ class App:
             messagebox.showwarning("没设备", "先点「测试连接」确认手机连上了")
             return
         png = os.path.join(BASE, "_screen.png")
-        try:
-            with open(png, "wb") as f:
-                subprocess.run(
-                    [ADB, "-s", serial, "exec-out", "screencap", "-p"],
-                    stdout=f, timeout=20,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-        except Exception as e:
-            messagebox.showerror("截图失败", str(e))
-            return
-        try:
-            img = tk.PhotoImage(file=png)
-        except Exception as e:
-            messagebox.showerror("读取截图失败", str(e))
-            return
-        if img.width() < 100 or img.height() < 100:
-            messagebox.showerror("截图异常", "手机截图是空的，确认手机亮屏后再点校准")
-            return
 
-        sw, sh = img.width(), img.height()
-        factor = max(1, -(-sw // 520), -(-sh // 760))  # 向上取整，缩到窗口内
-        disp = img.subsample(factor) if factor > 1 else img
+        def take_shot():
+            try:
+                with open(png, "wb") as f:
+                    subprocess.run(
+                        [ADB, "-s", serial, "exec-out", "screencap", "-p"],
+                        stdout=f, timeout=20,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+            except Exception as e:
+                return None, str(e)
+            try:
+                im = tk.PhotoImage(file=png)
+            except Exception as e:
+                return None, str(e)
+            if im.width() < 100 or im.height() < 100:
+                return None, "手机截图是空的，确认手机亮屏"
+            return im, None
+
+        def fit(im):
+            im_w, im_h = im.width(), im.height()
+            f = max(1, -(-im_w // 520), -(-im_h // 760))
+            return (im.subsample(f) if f > 1 else im), f, im_w, im_h
+
+        img, err = take_shot()
+        if not img:
+            messagebox.showerror("截图失败", err)
+            return
+        disp, factor, sw, sh = fit(img)
         cal = {}
+        state = {"img": img, "factor": factor, "sw": sw, "sh": sh}
 
         win = tk.Toplevel(self.root)
         win.title("坐标校准")
-        win.geometry(f"{sw // factor + 40}x{sh // factor + 170}")
+        win.geometry(f"{sw // factor + 40}x{sh // factor + 190}")
         win.img = img  # 防止被回收
 
         tk.Label(win, text="先选要校准的按钮，再在下面图片上点它的中心位置：",
@@ -441,7 +449,8 @@ class App:
             lbl_pos.config(text="本机已有校准记录（重新检测/点击会覆盖）", fg="#555")
 
         def on_click(ev):
-            ax, ay = ev.x * factor, ev.y * factor
+            f = state["factor"]
+            ax, ay = ev.x * f, ev.y * f
             cal[var.get()] = (ax, ay)
             name = "胶囊" if var.get() == "capsule" else "直播间✕"
             lbl_pos.config(text=f"{name}：实际坐标 ({ax}, {ay})", fg="#0a7d0a")
@@ -450,6 +459,21 @@ class App:
                                outline="red", width=2, tags="mark")
 
         canvas.bind("<Button-1>", on_click)
+
+        def refresh():
+            im, e = take_shot()
+            if not im:
+                lbl_pos.config(text="重新截图失败：" + (e or ""), fg="#a00000")
+                return
+            d2, f2, sw2, sh2 = fit(im)
+            state.update(img=im, factor=f2, sw=sw2, sh=sh2)
+            win.img = im
+            canvas.config(width=sw2 // f2, height=sh2 // f2)
+            canvas.delete("all")
+            canvas.create_image(0, 0, anchor="nw", image=d2)
+            canvas.image = d2  # 同样要保留引用
+            cal.clear()
+            lbl_pos.config(text="已重新截图，请重新点位置或自动检测", fg="#555")
 
         def test_tap():
             t = var.get()
@@ -471,7 +495,8 @@ class App:
             ax, ay = pt
             cal["capsule"] = (ax, ay)
             var.set("capsule")
-            cx, cy = ax // factor, ay // factor
+            f = state["factor"]
+            cx, cy = ax // f, ay // f
             canvas.delete("mark")
             canvas.create_oval(cx - 7, cy - 7, cx + 7, cy + 7, outline="red", width=2, tags="mark")
             lbl_pos.config(text=f"自动检测：胶囊 ({ax}, {ay})，测试点击后可保存", fg="#0a7d0a")
@@ -480,6 +505,7 @@ class App:
             if not cal:
                 messagebox.showinfo("提示", "先在图上点位置，或点「🤖 自动检测胶囊」")
                 return
+            sw2, sh2 = state["sw"], state["sh"]
             try:
                 with open(os.path.join(BASE, "config.json"), encoding="utf-8") as f:
                     cfg = json.load(f)
@@ -488,16 +514,17 @@ class App:
             devices = cfg.setdefault("devices", {})
             entry = devices.setdefault(serial, {})
             for k, (x, y) in cal.items():
-                entry[k] = [round(x * 1080 / sw), round(y * 2400 / sh)]
+                entry[k] = [round(x * 1080 / sw2), round(y * 2400 / sh2)]
             # 同分辨率的机型也能复用
-            devices.setdefault(f"{sw}x{sh}", {}).update(entry)
+            devices.setdefault(f"{sw2}x{sh2}", {}).update(entry)
             with open(os.path.join(BASE, "config.json"), "w", encoding="utf-8") as f:
                 json.dump(cfg, f, ensure_ascii=False, indent=1)
             lbl_pos.config(text="已保存到本机记录，重新点「开始」生效", fg="#0a7d0a")
-            self._log(f"坐标校准已保存（设备 {serial}，{sw}x{sh}），重新点开始生效", "ok")
+            self._log(f"坐标校准已保存（设备 {serial}，{sw2}x{sh2}），重新点开始生效", "ok")
 
         btns = tk.Frame(win)
         btns.pack(pady=6)
+        tk.Button(btns, text="🔄 重新截图", command=refresh).pack(side="left", padx=4)
         tk.Button(btns, text="🤖 自动检测胶囊", command=auto_detect).pack(side="left", padx=4)
         tk.Button(btns, text="🧪 测试点击", command=test_tap).pack(side="left", padx=4)
         tk.Button(btns, text="💾 保存", command=save).pack(side="left", padx=4)
