@@ -154,6 +154,7 @@ class App:
         self.lbl_sched = tk.Label(sched, text="每天到点自动开始（界面要开着）", fg="#888")
         self.lbl_sched.pack(side="left", padx=6)
         tk.Button(sched, text="📐 坐标校准", command=self.show_calibrate).pack(side="right")
+        tk.Button(sched, text="🧹 清理后台", command=self.cleanup_background).pack(side="right", padx=6)
 
         info = tk.Frame(self.root, padx=10)
         info.pack(fill="x")
@@ -268,6 +269,44 @@ class App:
             self.root.after(0, lambda: self.lbl_device.config(
                 text=label, fg=("#0a7d0a" if serial else "#a00000")))
         threading.Thread(target=work, daemon=True).start()
+
+    # ---------- 清理后台 ----------
+    def cleanup_background(self):
+        """结束所有残留的 worker / qishui_adb / supervisor 进程并释放锁。
+
+        界面被直接关掉/任务管理器杀掉时，子进程会变成孤儿继续持锁，
+        之后点「开始」就会一直提示「已经有一个实例在运行」。
+        """
+        self.stop()
+        ps = (
+            "Get-CimInstance Win32_Process | Where-Object { "
+            "($_.Name -like 'qishui_worker*' -or $_.Name -like 'python*' -or $_.Name -like 'pythonw*') "
+            "-and ($_.CommandLine -like '*qishui_adb.py*' -or $_.CommandLine -like '*supervisor.py*') "
+            "} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force; "
+            "Write-Output ('killed ' + $_.ProcessId) }"
+        )
+        try:
+            r = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                               capture_output=True, text=True, timeout=25,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            out = (r.stdout or "").strip()
+        except Exception as e:
+            out = f"清理失败：{e}"
+        try:
+            os.remove(os.path.join(BASE, "run.lock"))
+        except OSError:
+            pass
+        self.proc = None
+        self.user_stopped = True
+        self._reset_buttons()
+        self._set_state("已清理后台", "#0a7d0a")
+        self._log("—— 清理后台 ——", "ok")
+        if out:
+            for line in out.splitlines():
+                self._log("  " + line, "muted")
+        else:
+            self._log("  没有找到残留进程", "muted")
+        self._log("锁已释放，可以重新点「开始」", "ok")
 
     # ---------- 坐标校准 ----------
     def show_calibrate(self):
