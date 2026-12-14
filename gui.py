@@ -41,7 +41,23 @@ def _find_adb():
 
 ADB = _find_adb()
 
-VERSION = "1.4.2"
+VERSION = "1.4.3"
+
+
+def _sane_cap(v):
+    try:
+        x, y = v
+        return 0 <= y <= 480 and x >= 486
+    except Exception:
+        return False
+
+
+def _sane_live(v):
+    try:
+        x, y = v
+        return 0 <= y <= 480 and x >= 648
+    except Exception:
+        return False
 GITHUB_REPO = "65316/qishui-auto-vip"
 
 
@@ -387,13 +403,17 @@ class App:
         except Exception:
             devices = {}
         rec = devices.get(serial) or {}
-        if rec:
+        cap = rec.get("capsule") if _sane_cap(rec.get("capsule")) else None
+        live = rec.get("live_close") if _sane_live(rec.get("live_close")) else None
+        if cap or live:
             parts = []
-            if rec.get("capsule"):
-                parts.append("胶囊 " + str(tuple(rec["capsule"])))
-            if rec.get("live_close"):
-                parts.append("直播间✕ " + str(tuple(rec["live_close"])))
+            if cap:
+                parts.append("胶囊 " + str(tuple(cap)))
+            if live:
+                parts.append("直播间✕ " + str(tuple(live)))
             self.lbl_coord.config(text="坐标：本机校准 " + "，".join(parts), fg="#0a7d0a")
+        elif rec.get("capsule") or rec.get("live_close"):
+            self.lbl_coord.config(text="坐标：记录无效已忽略，用默认", fg="#b06a00")
         else:
             self.lbl_coord.config(text="坐标：默认（按分辨率换算）", fg="#555")
 
@@ -439,9 +459,13 @@ class App:
         devices = cfg.setdefault("devices", {})
         src = devices.get(key) or {}
         dst = devices.setdefault(serial, {})
-        for k in ("capsule", "live_close", "name", "brand", "model", "size"):
+        for k in ("name", "brand", "model", "size"):
             if src.get(k):
                 dst[k] = src[k]
+        if _sane_cap(src.get("capsule")):
+            dst["capsule"] = src["capsule"]
+        if _sane_live(src.get("live_close")):
+            dst["live_close"] = src["live_close"]
         dst["last_seen"] = time.strftime("%Y-%m-%d %H:%M")
         with open(os.path.join(BASE, "config.json"), "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=1)
@@ -510,18 +534,16 @@ class App:
             lx, ly = num("livex"), num("livey")
             if cx is not None and cy is not None:
                 entry["capsule"] = [round(cx * 1080 / sw), round(cy * 2400 / sh)]
-                if entry["capsule"][1] > 480 or entry["capsule"][0] < 486:
-                    if not messagebox.askyesno(
-                            "坐标可能不对",
-                            "胶囊坐标看起来在屏幕中部/左侧。\n胶囊应在右上角，确定保存吗？"):
-                        return
+                if not _sane_cap(entry["capsule"]):
+                    messagebox.showwarning(
+                        "坐标不对", "胶囊坐标看起来在屏幕中部/左侧。\n胶囊应在右上角，请重新填写")
+                    return
             if lx is not None and ly is not None:
                 entry["live_close"] = [round(lx * 1080 / sw), round(ly * 2400 / sh)]
-                if entry["live_close"][1] > 480 or entry["live_close"][0] < 648:
-                    if not messagebox.askyesno(
-                            "坐标可能不对",
-                            "直播间✕坐标看起来在屏幕中部/左侧。\n✕应在右上角，确定保存吗？"):
-                        return
+                if not _sane_live(entry["live_close"]):
+                    messagebox.showwarning(
+                        "坐标不对", "直播间✕坐标看起来在屏幕中部/左侧。\n✕应在右上角，请重新填写")
+                    return
             s = getattr(self, "serial", None)
             key = s or ("manual-" + time.strftime("%Y%m%d%H%M%S"))
             try:
@@ -920,11 +942,11 @@ class App:
                 if k == "capsule" and x < sw2 * 0.45:
                     problems.append("胶囊应该靠屏幕右侧")
             if problems:
-                if not messagebox.askyesno(
-                        "坐标可能不对",
-                        "\n".join(dict.fromkeys(problems)) +
-                        "\n\n胶囊和直播间 ✕ 都在屏幕右上角，确认要保存吗？"):
-                    return
+                messagebox.showwarning(
+                    "坐标不对",
+                    "\n".join(dict.fromkeys(problems)) +
+                    "\n\n胶囊和直播间 ✕ 都在屏幕右上角，请重新点或点「🤖 自动检测胶囊」")
+                return
             try:
                 with open(os.path.join(BASE, "config.json"), encoding="utf-8") as f:
                     cfg = json.load(f)
