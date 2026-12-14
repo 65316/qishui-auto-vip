@@ -381,18 +381,28 @@ class App:
         之后点「开始」就会一直提示「已经有一个实例在运行」。
         """
         self.stop()
+        # 打包版 worker 叫 qishui_worker.exe，命令行里没有 qishui_adb.py，
+        # 必须按进程名单独匹配（之前只按命令行过滤，所以「没找到」却仍持锁）
         ps = (
             "Get-CimInstance Win32_Process | Where-Object { "
-            "($_.Name -like 'qishui_worker*' -or $_.Name -like 'python*' -or $_.Name -like 'pythonw*') "
-            "-and ($_.CommandLine -like '*qishui_adb.py*' -or $_.CommandLine -like '*supervisor.py*') "
+            "($_.Name -like 'qishui_worker*') "
+            "-or (($_.Name -like 'python*' -or $_.Name -like 'pythonw*') "
+            "-and ($_.CommandLine -like '*qishui_adb.py*' -or $_.CommandLine -like '*supervisor.py*')) "
             "} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force; "
             "Write-Output ('killed ' + $_.ProcessId) }"
         )
+        gui_count = 0
         try:
             r = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
                                capture_output=True, text=True, timeout=25,
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             out = (r.stdout or "").strip()
+            r2 = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "(Get-CimInstance Win32_Process | Where-Object { $_.Name -like '*VIP.exe' } | Measure-Object).Count"],
+                capture_output=True, text=True, timeout=15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            gui_count = int((r2.stdout or "0").strip() or 0)
         except Exception as e:
             out = f"清理失败：{e}"
         try:
@@ -409,6 +419,8 @@ class App:
                 self._log("  " + line, "muted")
         else:
             self._log("  没有找到残留进程", "muted")
+        if gui_count > 1:
+            self._log(f"⚠️ 检测到 {gui_count} 个界面窗口在开，请关掉多余的，否则还会抢锁", "warn")
         self._log("锁已释放，可以重新点「开始」", "ok")
 
     # ---------- 坐标校准 ----------
