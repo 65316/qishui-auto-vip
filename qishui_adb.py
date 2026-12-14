@@ -406,6 +406,29 @@ def find_green_button(png):
     return sx // cnt, sy // cnt
 
 
+def find_red_button(png):
+    """找屏幕中部的大块红色按钮（「领取奖励」「立即领取」等），返回中心坐标或 None。"""
+    w, h, ch, px = png_rgb(png)
+    if not w:
+        return None
+    stride = w * ch
+    x1, x2 = int(w * 0.10), int(w * 0.90)
+    y1, y2 = int(h * 0.35), int(h * 0.75)
+    cnt = sx = sy = 0
+    for y in range(y1, y2, 2):
+        base = y * stride
+        for x in range(x1, x2, 2):
+            i = base + x * ch
+            r, g, b = px[i], px[i + 1], px[i + 2]
+            if r > 170 and g < 90 and b < 90:
+                cnt += 1
+                sx += x
+                sy += y
+    if cnt < 1500:
+        return None
+    return sx // cnt, sy // cnt
+
+
 COUNTDOWN_RE = re.compile(r"\d+\s*秒后")
 
 # 直播间里才有的字样，用来判断“已经进去了”
@@ -625,6 +648,17 @@ def main():
 
         if action is None:
             idle += 1
+            # 弹窗/落地页按钮读不到时，用截图找中部的大块红/绿按钮
+            # （「再看N个视频」的红色领取奖励、绿色领取奖励等）
+            if idle % 2 == 1:
+                shot = screencap(args.serial)
+                ptc = find_red_button(shot) or find_green_button(shot)
+                if ptc:
+                    log(f"截图兜底：发现中部按钮 -> {ptc}")
+                    tap(args.serial, ptc, args.dry_run)
+                    last_progress = time.time()
+                    time.sleep(1.5)
+                    continue
             # 广告页兜底：激励视频落地页的「领取成功」胶囊常在无障碍树外，
             # dump 成功却读不到按钮。空闲两轮以上且仍在广告页就盲点胶囊。
             # 广告没播完时会弹「还需等待」，无害；播完点它就是领奖。

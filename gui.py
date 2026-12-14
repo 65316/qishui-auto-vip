@@ -41,7 +41,7 @@ def _find_adb():
 
 ADB = _find_adb()
 
-VERSION = "1.4.3"
+VERSION = "1.5.0"
 
 
 def _sane_cap(v):
