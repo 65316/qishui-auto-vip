@@ -170,6 +170,23 @@ def load_config():
         return {}
 
 
+def resolve_coords(cfg, serial, size):
+    """取当前设备的校准坐标（1080×2400 基准）。
+
+    查找顺序：devices[serial] → devices["宽x高"] → 顶层旧格式 → 默认常量。
+    这样每台手机第一次校准后，下次插上自动用它的记录；同分辨率的机型也能复用。
+    """
+    devices = cfg.get("devices") or {}
+    entry = {}
+    if serial in devices:
+        entry = devices[serial]
+    else:
+        entry = devices.get(f"{size[0]}x{size[1]}", {})
+    cap = tuple(entry.get("capsule") or cfg.get("capsule") or CAPSULE_PT)
+    live = tuple(entry.get("live_close") or cfg.get("live_close") or LIVE_CLOSE_PT)
+    return cap, live
+
+
 def _today_stat():
     """读今天已领次数和累计有记录的天数（不改文件）。"""
     today = datetime.now().strftime("%Y-%m-%d")
@@ -465,11 +482,11 @@ def main():
     log(f"启动 serial={args.serial} max_ads={args.max_ads} dry_run={args.dry_run}")
     size = screen_size(args.serial)
     cfg = load_config()
-    cap_base = tuple(cfg.get("capsule") or CAPSULE_PT)
-    live_base = tuple(cfg.get("live_close") or LIVE_CLOSE_PT)
+    cap_base, live_base = resolve_coords(cfg, args.serial, size)
     capsule = scaled_pt(cap_base, size)
     live_close = scaled_pt(live_base, size)
-    log(f"分辨率 {size[0]}x{size[1]}，胶囊 {capsule}，直播间关闭 {live_close}")
+    src = "校准记录" if cfg.get("devices") else "默认坐标"
+    log(f"分辨率 {size[0]}x{size[1]}，胶囊 {capsule}，直播间关闭 {live_close}（{src}）")
 
     today_n, total_days = _today_stat()
     log(f"今日已领 {today_n} 次（累计 {total_days} 天）")

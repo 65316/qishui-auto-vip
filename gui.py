@@ -15,6 +15,11 @@ import time
 import tkinter as tk
 from tkinter import messagebox, scrolledtext
 
+try:
+    from qishui_adb import png_rgb
+except Exception:  # 打包异常时退回手动校准
+    png_rgb = None
+
 FROZEN = getattr(sys, "frozen", False)
 if FROZEN:
     BASE = os.path.dirname(sys.executable)
@@ -34,6 +39,70 @@ def _find_adb():
 
 
 ADB = _find_adb()
+
+
+def auto_detect_capsule(png_path):
+    """在截图顶部条带里找最右侧的「白字胶囊」（领取成功 / N秒后可领取奖励）。
+
+    广告页顶部是「深色底 + 白字」的一排胶囊：左「广告」、中「反馈」、
+    右「领取成功 / N秒后可领取奖励」。按白色像素分列，取最右的一组白字，
+    它的中心就是胶囊要点的位置。找不到返回 None（交给手动点）。
+    """
+    if png_rgb is None:
+        return None
+    try:
+        with open(png_path, "rb") as f:
+            w, h, ch, px = png_rgb(f.read())
+    except Exception:
+        return None
+    if not w:
+        return None
+    stride = w * ch
+    y1, y2 = int(h * 0.02), int(h * 0.10)
+    step_y = max(1, (y2 - y1) // 40)
+    step_x = max(1, w // 500)
+
+    rows = []
+    for x in range(0, w, step_x):
+        cnt = total = 0
+        for y in range(y1, y2, step_y):
+            i = y * stride + x * ch
+            r, g, b = px[i], px[i + 1], px[i + 2]
+            total += 1
+            if r > 200 and g > 200 and b > 200:
+                cnt += 1
+        rows.append((x, cnt / total if total else 0))
+
+    cols = [x for x, ratio in rows if ratio > 0.02]
+    if not cols:
+        return None
+
+    merge_gap = max(step_x * 6, int(w * 0.06))
+    groups = []
+    start = prev = cols[0]
+    for x in cols[1:]:
+        if x - prev <= merge_gap:
+            prev = x
+        else:
+            groups.append((start, prev))
+            start = prev = x
+    groups.append((start, prev))
+    groups = [g for g in groups if 20 <= (g[1] - g[0]) <= w * 0.5]
+    if not groups:
+        return None
+
+    x1, x2 = groups[-1]  # 最右侧一组白字（领取成功 / ✕）
+    ys = []
+    for y in range(y1, y2, step_y):
+        for x in range(x1, x2, max(1, step_x)):
+            i = y * stride + x * ch
+            r, g, b = px[i], px[i + 1], px[i + 2]
+            if r > 200 and g > 200 and b > 200:
+                ys.append(y)
+                break
+    if not ys:
+        return None
+    return ((x1 + x2) // 2, (min(ys) + max(ys)) // 2)
 
 HELP_TEXT = """【日常使用】
 1. 手机打开汽水音乐 →「看广告领 VIP」页面
@@ -363,6 +432,13 @@ class App:
 
         lbl_pos = tk.Label(win, text="还没点位置", fg="#555")
         lbl_pos.pack()
+        try:
+            with open(os.path.join(BASE, "config.json"), encoding="utf-8") as f:
+                rec = ((json.load(f).get("devices") or {}).get(serial) or {})
+        except Exception:
+            rec = {}
+        if rec:
+            lbl_pos.config(text="本机已有校准记录（重新检测/点击会覆盖）", fg="#555")
 
         def on_click(ev):
             ax, ay = ev.x * factor, ev.y * factor
@@ -387,24 +463,42 @@ class App:
             )
             lbl_pos.config(text=f"已测试点击 ({x}, {y})，看手机上有没有点中", fg="#b06a00")
 
+        def auto_detect():
+            pt = auto_detect_capsule(png)
+            if not pt:
+                lbl_pos.config(text="自动检测没找到胶囊，请手动在图上点", fg="#b06a00")
+                return
+            ax, ay = pt
+            cal["capsule"] = (ax, ay)
+            var.set("capsule")
+            cx, cy = ax // factor, ay // factor
+            canvas.delete("mark")
+            canvas.create_oval(cx - 7, cy - 7, cx + 7, cy + 7, outline="red", width=2, tags="mark")
+            lbl_pos.config(text=f"自动检测：胶囊 ({ax}, {ay})，测试点击后可保存", fg="#0a7d0a")
+
         def save():
             if not cal:
-                messagebox.showinfo("提示", "先在图片上点一下位置")
+                messagebox.showinfo("提示", "先在图上点位置，或点「🤖 自动检测胶囊」")
                 return
             try:
                 with open(os.path.join(BASE, "config.json"), encoding="utf-8") as f:
                     cfg = json.load(f)
             except Exception:
                 cfg = {}
+            devices = cfg.setdefault("devices", {})
+            entry = devices.setdefault(serial, {})
             for k, (x, y) in cal.items():
-                cfg[k] = [round(x * 1080 / sw), round(y * 2400 / sh)]
+                entry[k] = [round(x * 1080 / sw), round(y * 2400 / sh)]
+            # 同分辨率的机型也能复用
+            devices.setdefault(f"{sw}x{sh}", {}).update(entry)
             with open(os.path.join(BASE, "config.json"), "w", encoding="utf-8") as f:
                 json.dump(cfg, f, ensure_ascii=False, indent=1)
-            lbl_pos.config(text="已保存，重新点「开始」生效", fg="#0a7d0a")
-            self._log("坐标校准已保存到 config.json，重新点开始生效", "ok")
+            lbl_pos.config(text="已保存到本机记录，重新点「开始」生效", fg="#0a7d0a")
+            self._log(f"坐标校准已保存（设备 {serial}，{sw}x{sh}），重新点开始生效", "ok")
 
         btns = tk.Frame(win)
         btns.pack(pady=6)
+        tk.Button(btns, text="🤖 自动检测胶囊", command=auto_detect).pack(side="left", padx=4)
         tk.Button(btns, text="🧪 测试点击", command=test_tap).pack(side="left", padx=4)
         tk.Button(btns, text="💾 保存", command=save).pack(side="left", padx=4)
         tk.Button(btns, text="关闭", command=win.destroy).pack(side="left", padx=4)
