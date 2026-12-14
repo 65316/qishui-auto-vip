@@ -41,7 +41,7 @@ def _find_adb():
 
 ADB = _find_adb()
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 GITHUB_REPO = "65316/qishui-auto-vip"
 
 
@@ -191,6 +191,7 @@ class App:
         root.minsize(520, 420)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         self._build()
+        self._refresh_profiles()
         self._poll()
         self.root.after(5000, self._sched_tick)
 
@@ -234,6 +235,15 @@ class App:
 
         info = tk.Frame(self.root, padx=10)
         info.pack(fill="x")
+        prof = tk.Frame(info)
+        prof.pack(fill="x")
+        tk.Label(prof, text="档案：").pack(side="left")
+        self.var_profile = tk.StringVar()
+        self.cmb_profile = ttk.Combobox(prof, textvariable=self.var_profile,
+                                        state="readonly", width=26)
+        self.cmb_profile.pack(side="left")
+        self.cmb_profile.bind("<<ComboboxSelected>>", self._apply_profile)
+        tk.Button(prof, text="➕ 新建", command=self._new_profile).pack(side="left", padx=6)
         self.lbl_device = tk.Label(info, text="设备：检查中…", anchor="w")
         self.lbl_device.pack(fill="x")
         self.lbl_coord = tk.Label(info, text="坐标：默认（按分辨率换算）", anchor="w", fg="#555")
@@ -363,6 +373,7 @@ class App:
                 self.lbl_device.config(
                     text=label, fg=("#0a7d0a" if serial else "#a00000"))
                 self._update_coord_label(serial)
+                self._refresh_profiles()
             self.root.after(0, done)
         threading.Thread(target=work, daemon=True).start()
 
@@ -383,6 +394,139 @@ class App:
             self.lbl_coord.config(text="坐标：本机校准 " + "，".join(parts), fg="#0a7d0a")
         else:
             self.lbl_coord.config(text="坐标：默认（按分辨率换算）", fg="#555")
+
+    # ---------- 档案（登录/选择页） ----------
+    def _load_profiles(self):
+        try:
+            with open(os.path.join(BASE, "config.json"), encoding="utf-8") as f:
+                devices = (json.load(f).get("devices") or {})
+        except Exception:
+            return []
+        return [(v.get("name"), k) for k, v in devices.items() if v.get("name")]
+
+    def _refresh_profiles(self):
+        self._profiles = self._load_profiles()
+        self.cmb_profile.config(values=[n for n, _ in self._profiles])
+        serial = getattr(self, "serial", None)
+        try:
+            with open(os.path.join(BASE, "config.json"), encoding="utf-8") as f:
+                devices = (json.load(f).get("devices") or {})
+        except Exception:
+            devices = {}
+        e = devices.get(serial) or {}
+        if e.get("name"):
+            self.var_profile.set(e["name"])
+
+    def _apply_profile(self, event=None):
+        name = self.var_profile.get()
+        key = next((k for n, k in getattr(self, "_profiles", []) if n == name), None)
+        if not key:
+            return
+        serial = getattr(self, "serial", None)
+        if not serial:
+            serials, _ = self._adb_devices()
+            serial = self._pick(serials) if serials else None
+        if not serial:
+            messagebox.showwarning("没设备", "先连上手机，再选择档案")
+            return
+        try:
+            with open(os.path.join(BASE, "config.json"), encoding="utf-8") as f:
+                cfg = json.load(f)
+        except Exception:
+            cfg = {}
+        devices = cfg.setdefault("devices", {})
+        src = devices.get(key) or {}
+        dst = devices.setdefault(serial, {})
+        for k in ("capsule", "live_close", "name", "brand", "model", "size"):
+            if src.get(k):
+                dst[k] = src[k]
+        dst["last_seen"] = time.strftime("%Y-%m-%d %H:%M")
+        with open(os.path.join(BASE, "config.json"), "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=1)
+        self.serial = serial
+        self._update_coord_label(serial)
+        self._log(f"已应用档案「{name}」到 {serial}，点开始生效", "ok")
+
+    def _new_profile(self):
+        win = tk.Toplevel(self.root)
+        win.title("新建手机档案")
+        win.geometry("420x400")
+        serial = getattr(self, "serial", None)
+        try:
+            with open(os.path.join(BASE, "config.json"), encoding="utf-8") as f:
+                pre = (json.load(f).get("devices") or {}).get(serial) or {}
+        except Exception:
+            pre = {}
+        cap = pre.get("capsule") or ["", ""]
+        live = pre.get("live_close") or ["", ""]
+        rows = [
+            ("名称（必填）", "name", pre.get("name", "")),
+            ("品牌", "brand", pre.get("brand", "")),
+            ("型号", "model", pre.get("model", "")),
+            ("分辨率（如 1080x2412）", "size", pre.get("size", "1080x2400")),
+            ("胶囊 X（手机像素）", "capx", cap[0]),
+            ("胶囊 Y（手机像素）", "capy", cap[1]),
+            ("直播间✕ X", "livex", live[0]),
+            ("直播间✕ Y", "livey", live[1]),
+        ]
+        fields = {}
+        for label, key, default in rows:
+            row = tk.Frame(win)
+            row.pack(fill="x", padx=12, pady=3)
+            tk.Label(row, text=label, width=20, anchor="w").pack(side="left")
+            var = tk.StringVar(value=str(default if default not in (None, "") else ""))
+            tk.Entry(row, textvariable=var, width=22).pack(side="left", fill="x", expand=True)
+            fields[key] = var
+        tk.Label(win, text="点位填手机截图上看到的实际像素（留空则用默认坐标）",
+                 fg="#888", font=("Microsoft YaHei UI", 9)).pack(pady=(6, 2))
+
+        def save():
+            name = fields["name"].get().strip()
+            if not name:
+                messagebox.showwarning("缺少名称", "名称必填")
+                return
+            try:
+                sw, sh = [int(x) for x in re.split(r"[xX×*]", fields["size"].get().strip())]
+                if sw <= 0 or sh <= 0:
+                    raise ValueError
+            except Exception:
+                messagebox.showwarning("分辨率不对", "格式如 1080x2412")
+                return
+
+            def num(key):
+                try:
+                    return int(float(fields[key].get().strip()))
+                except Exception:
+                    return None
+
+            entry = {"name": name,
+                     "brand": fields["brand"].get().strip(),
+                     "model": fields["model"].get().strip(),
+                     "size": f"{sw}x{sh}",
+                     "last_seen": time.strftime("%Y-%m-%d %H:%M")}
+            cx, cy = num("capx"), num("capy")
+            lx, ly = num("livex"), num("livey")
+            if cx is not None and cy is not None:
+                entry["capsule"] = [round(cx * 1080 / sw), round(cy * 2400 / sh)]
+            if lx is not None and ly is not None:
+                entry["live_close"] = [round(lx * 1080 / sw), round(ly * 2400 / sh)]
+            s = getattr(self, "serial", None)
+            key = s or ("manual-" + time.strftime("%Y%m%d%H%M%S"))
+            try:
+                with open(os.path.join(BASE, "config.json"), encoding="utf-8") as f:
+                    cfg = json.load(f)
+            except Exception:
+                cfg = {}
+            cfg.setdefault("devices", {})[key] = entry
+            with open(os.path.join(BASE, "config.json"), "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=1)
+            self._refresh_profiles()
+            self.var_profile.set(name)
+            self._update_coord_label(key)
+            self._log(f"已新建档案「{name}」（{sw}x{sh}），点开始生效", "ok")
+            win.destroy()
+
+        tk.Button(win, text="💾 保存", width=12, command=save).pack(pady=10)
 
     def _device_name(self, serial, model=""):
         """查这台手机在档案里的名字：先按序列号，再按同型号兜底。"""
