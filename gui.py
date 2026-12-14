@@ -334,7 +334,17 @@ class App:
         def work():
             serial, err = self._ensure_serial()
             if serial:
-                label = "设备：✅ " + serial + ("（无线）" if ":" in serial else "（USB）")
+                model = ""
+                try:
+                    model = subprocess.run(
+                        [ADB, "-s", serial, "shell", "getprop", "ro.product.model"],
+                        capture_output=True, text=True, timeout=8,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    ).stdout.strip()
+                except Exception:
+                    pass
+                label = ("设备：✅ " + (model + " · " if model else "") + serial +
+                         ("（无线）" if ":" in serial else "（USB）"))
             else:
                 label = "设备：❌ " + (err or "")
 
@@ -431,8 +441,9 @@ class App:
             return im, None
 
         def fit(im):
+            """按宽度 700 缩放，尽量大地显示；高度超出窗口时用滚动条。"""
             im_w, im_h = im.width(), im.height()
-            f = max(1, -(-im_w // 520), -(-im_h // 760))
+            f = max(1, round(im_w / 700))
             return (im.subsample(f) if f > 1 else im), f, im_w, im_h
 
         img, err = take_shot()
@@ -443,12 +454,16 @@ class App:
         cal = {}
         state = {"img": img, "factor": factor, "sw": sw, "sh": sh}
 
+        disp_w, disp_h = sw // factor, sh // factor
+        win_h = min(int(self.root.winfo_screenheight() * 0.88), disp_h + 180)
+        view_h = max(300, win_h - 180)
+
         win = tk.Toplevel(self.root)
         win.title("坐标校准")
-        win.geometry(f"{sw // factor + 40}x{sh // factor + 190}")
+        win.geometry(f"{disp_w + 60}x{win_h}")
         win.img = img  # 防止被回收
 
-        tk.Label(win, text="先选要校准的按钮，再在下面图片上点它的中心位置：",
+        tk.Label(win, text="先选要校准的按钮，再在下面图片上点它的中心位置（可滚动）：",
                  font=("Microsoft YaHei UI", 9)).pack(pady=(8, 2))
         var = tk.StringVar(value="capsule")
         row = tk.Frame(win)
@@ -456,11 +471,18 @@ class App:
         tk.Radiobutton(row, text="右上角「领取成功」胶囊", variable=var, value="capsule").pack(side="left")
         tk.Radiobutton(row, text="直播间右上角 ✕", variable=var, value="live_close").pack(side="left", padx=10)
 
-        canvas = tk.Canvas(win, width=sw // factor, height=sh // factor,
+        holder = tk.Frame(win)
+        holder.pack(pady=4)
+        canvas = tk.Canvas(holder, width=disp_w, height=min(disp_h, view_h),
                            highlightthickness=1, highlightbackground="#aaa")
-        canvas.pack(pady=4)
+        vsb = tk.Scrollbar(holder, orient="vertical", command=canvas.yview)
+        canvas.config(yscrollcommand=vsb.set, scrollregion=(0, 0, disp_w, disp_h))
+        canvas.pack(side="left")
+        vsb.pack(side="left", fill="y")
         canvas.create_image(0, 0, anchor="nw", image=disp)
         canvas.image = disp  # 必须保留引用，否则图像被回收、画布一片空白
+        canvas.bind("<MouseWheel>",
+                    lambda e: canvas.yview_scroll(int(-e.delta / 120), "units"))
 
         lbl_pos = tk.Label(win, text="还没点位置", fg="#555")
         lbl_pos.pack()
@@ -492,10 +514,13 @@ class App:
             d2, f2, sw2, sh2 = fit(im)
             state.update(img=im, factor=f2, sw=sw2, sh=sh2)
             win.img = im
-            canvas.config(width=sw2 // f2, height=sh2 // f2)
+            dw2, dh2 = sw2 // f2, sh2 // f2
+            canvas.config(width=dw2, height=min(dh2, view_h),
+                          scrollregion=(0, 0, dw2, dh2))
             canvas.delete("all")
             canvas.create_image(0, 0, anchor="nw", image=d2)
             canvas.image = d2  # 同样要保留引用
+            canvas.yview_moveto(0)
             cal.clear()
             lbl_pos.config(text="已重新截图，请重新点位置或自动检测", fg="#555")
 
