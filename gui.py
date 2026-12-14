@@ -333,6 +333,9 @@ class App:
         except Exception as e:
             messagebox.showerror("读取截图失败", str(e))
             return
+        if img.width() < 100 or img.height() < 100:
+            messagebox.showerror("截图异常", "手机截图是空的，确认手机亮屏后再点校准")
+            return
 
         sw, sh = img.width(), img.height()
         factor = max(1, -(-sw // 520), -(-sh // 760))  # 向上取整，缩到窗口内
@@ -356,6 +359,7 @@ class App:
                            highlightthickness=1, highlightbackground="#aaa")
         canvas.pack(pady=4)
         canvas.create_image(0, 0, anchor="nw", image=disp)
+        canvas.image = disp  # 必须保留引用，否则图像被回收、画布一片空白
 
         lbl_pos = tk.Label(win, text="还没点位置", fg="#555")
         lbl_pos.pack()
